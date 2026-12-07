@@ -81,3 +81,5 @@ TCP client–server trivia (Python sockets). Solo player. Multiple choice A/B/C/
 - Question bank starts small (about 5); more can always be added later.
 - Score = {(correct / number of questions played) × 100 }"%", shown as a percentage.
 - Invalid messages get an `ERROR|<reason>` reply from the server.
+
+## AI used to create 30 question related to TCP.
