@@ -1,4 +1,5 @@
 import socket
+import random
 from datetime import datetime
 from questions import QUESTIONS, MAX_QUESTIONS
 
@@ -78,6 +79,47 @@ def handle_start(conn, log):
     return num
 
 
+# ---- format a question message ----
+def format_question(q):
+    return (
+        f"QUESTION|{q['id']}|{q['text']}|"
+        f"A) {q['A']}|B) {q['B']}|C) {q['C']}|D) {q['D']}"
+    )
+
+
+# ---- ask questions randomly with no repeats ----
+def ask_questions_randomly(conn, log, num):
+    selected = random.sample(QUESTIONS, num)  # random + no repeats
+
+    for q in selected:
+        send_msg(conn, log, format_question(q))
+
+        msg = recv_msg(conn, log)
+        if msg is None:
+            print("Client disconnected during questions")
+            return False
+
+        if not msg.startswith("ANSWER|"):
+            send_msg(conn, log, "ERROR|Expected ANSWER|<id>|<A/B/C/D>")
+            return False
+
+        parts = msg.split("|")
+        if len(parts) != 3:
+            send_msg(conn, log, "ERROR|Use ANSWER|<id>|<A/B/C/D>")
+            return False
+
+        choice = parts[2].strip().upper()
+        if choice not in ("A", "B", "C", "D"):
+            send_msg(conn, log, "ERROR|Answer must be A, B, C, or D")
+            return False
+
+        # No scoring yet — just acknowledge
+        send_msg(conn, log, "NEXT")
+
+    send_msg(conn, log, "DONE")
+    return True
+
+
 # ---- handle one client session ----
 def handle_client(conn, addr):
     print(f"Connected by {addr}")
@@ -93,7 +135,7 @@ def handle_client(conn, addr):
         write_log(log, player_name)
         return
 
-    print(f"{player_name} ready for {num} question(s). Bank size: {len(QUESTIONS)}")
+    ask_questions_randomly(conn, log, num)
     write_log(log, player_name)
 
 

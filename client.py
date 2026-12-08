@@ -51,6 +51,46 @@ def ask_num_questions(sock):
     return num
 
 
+# ---- ask / answer questions (no score yet) ----
+def ask_questions(sock):
+    while True:
+        msg = recv_msg(sock)
+        if msg is None:
+            print("Server closed the connection")
+            return
+
+        if msg.startswith("QUESTION|"):
+            parts = msg.split("|")
+            print("\n" + "-" * 40)
+            print(f"Question {parts[1]}: {parts[2]}")
+            for option in parts[3:]:
+                print(f"  {option}")
+
+            while True:
+                choice = input("Your answer (A/B/C/D): ").strip().upper()
+                if choice in ("A", "B", "C", "D"):
+                    break
+                print("Please enter A, B, C, or D.")
+
+            send_msg(sock, f"ANSWER|{parts[1]}|{choice}")
+            reply = recv_msg(sock)
+            if not reply or reply.startswith("ERROR"):
+                print(reply if reply else "No reply from server")
+                return
+            # NEXT means move on; ignore content for now
+
+        elif msg == "DONE":
+            print("\nAll questions finished.")
+            return
+
+        elif msg.startswith("ERROR|"):
+            print(msg)
+            return
+
+        else:
+            print(msg)
+
+
 # ---- main ----
 def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -61,6 +101,7 @@ def main():
             return
         if ask_num_questions(s) is None:
             return
+        ask_questions(s)
 
 
 if __name__ == "__main__":
