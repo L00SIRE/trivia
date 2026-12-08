@@ -1,0 +1,13 @@
+# Session logs (generated each game)
+session_*.txt
+
+# Local study notes
+TERMS.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+.venv/
+venv/

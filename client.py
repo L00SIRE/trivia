@@ -51,7 +51,7 @@ def ask_num_questions(sock):
     return num
 
 
-# ---- ask / answer questions (no score yet) ----
+# ---- ask / answer questions and show score ----
 def ask_questions(sock):
     while True:
         msg = recv_msg(sock)
@@ -77,10 +77,20 @@ def ask_questions(sock):
             if not reply or reply.startswith("ERROR"):
                 print(reply if reply else "No reply from server")
                 return
-            # NEXT means move on; ignore content for now
 
-        elif msg == "DONE":
-            print("\nAll questions finished.")
+            # RESULT|correct|2  or  RESULT|wrong|1
+            if reply.startswith("RESULT|"):
+                result_parts = reply.split("|")
+                print(f"{result_parts[1].upper()}! Score so far: {result_parts[2]}")
+
+        elif msg.startswith("FINAL|"):
+            parts = msg.split("|")
+            print("\n" + "=" * 40)
+            print(f"Game over! Score: {parts[1]} ({parts[2]})")
+            send_msg(sock, "BYE")
+            bye = recv_msg(sock)
+            if bye:
+                print(bye)
             return
 
         elif msg.startswith("ERROR|"):

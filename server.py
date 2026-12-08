@@ -87,9 +87,11 @@ def format_question(q):
     )
 
 
-# ---- ask questions randomly with no repeats ----
+# ---- ask questions randomly with no repeats + score ----
 def ask_questions_randomly(conn, log, num):
     selected = random.sample(QUESTIONS, num)  # random + no repeats
+    correct = 0
+    asked = 0
 
     for q in selected:
         send_msg(conn, log, format_question(q))
@@ -97,27 +99,40 @@ def ask_questions_randomly(conn, log, num):
         msg = recv_msg(conn, log)
         if msg is None:
             print("Client disconnected during questions")
-            return False
+            return correct, asked
 
         if not msg.startswith("ANSWER|"):
             send_msg(conn, log, "ERROR|Expected ANSWER|<id>|<A/B/C/D>")
-            return False
+            return correct, asked
 
         parts = msg.split("|")
         if len(parts) != 3:
             send_msg(conn, log, "ERROR|Use ANSWER|<id>|<A/B/C/D>")
-            return False
+            return correct, asked
 
         choice = parts[2].strip().upper()
         if choice not in ("A", "B", "C", "D"):
             send_msg(conn, log, "ERROR|Answer must be A, B, C, or D")
-            return False
+            return correct, asked
 
-        # No scoring yet — just acknowledge
-        send_msg(conn, log, "NEXT")
+        asked += 1
+        if choice == q["answer"]:
+            correct += 1
+            send_msg(conn, log, f"RESULT|correct|{correct}")
+        else:
+            send_msg(conn, log, f"RESULT|wrong|{correct}")
 
-    send_msg(conn, log, "DONE")
-    return True
+    return correct, asked
+
+
+# ---- send final score as percent ----
+def send_final_score(conn, log, correct, asked):
+    percent = int((correct / asked) * 100) if asked else 0
+    send_msg(conn, log, f"FINAL|{correct}/{asked}|{percent}%")
+
+    msg = recv_msg(conn, log)
+    if msg == "BYE":
+        send_msg(conn, log, "BYE")
 
 
 # ---- handle one client session ----
@@ -135,7 +150,9 @@ def handle_client(conn, addr):
         write_log(log, player_name)
         return
 
-    ask_questions_randomly(conn, log, num)
+    correct, asked = ask_questions_randomly(conn, log, num)
+    if asked > 0:
+        send_final_score(conn, log, correct, asked)
     write_log(log, player_name)
 
 
