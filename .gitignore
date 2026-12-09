@@ -11,3 +11,6 @@ __pycache__/
 .Python
 .venv/
 venv/
+
+# Presentation screenshots
+presentation/

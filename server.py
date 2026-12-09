@@ -218,6 +218,9 @@ def handle_client(conn, addr):
             return
         correct, review = result
         send_final_score(conn, log, buffer, correct, review, num)
+    except ConnectionError:
+        # client vanished without a clean close (TCP reset or broken pipe)
+        print("Client disconnected")
     finally:
         write_log(log, player_name)
 
