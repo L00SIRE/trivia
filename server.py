@@ -18,12 +18,20 @@ def write_log(entries, player_name):
     print(f"Session log saved: {filename}")
 
 
-# ---- send / receive with logging ----
-def recv_msg(conn, log):
-    data = conn.recv(1024)
-    if not data:
-        return None
-    msg = data.decode().strip()
+# ---- send / receive with logging (newline = end of one message) ----
+def recv_msg(conn, log, buffer):
+    while "\n" not in buffer[0]:
+        data = conn.recv(1024)
+        if not data:
+            return None
+        buffer[0] += data.decode()
+
+    line, rest = buffer[0].split("\n", 1)
+    buffer[0] = rest
+    msg = line.strip()
+    if not msg:
+        return recv_msg(conn, log, buffer)
+
     entry = f"[{datetime.now().isoformat(timespec='seconds')}] Client: {msg}"
     log.append(entry)
     print(entry)
@@ -31,15 +39,15 @@ def recv_msg(conn, log):
 
 
 def send_msg(conn, log, msg):
-    conn.sendall(msg.encode())
+    conn.sendall((msg + "\n").encode())
     entry = f"[{datetime.now().isoformat(timespec='seconds')}] Server: {msg}"
     log.append(entry)
     print(entry)
 
 
 # ---- handle NAME and reply HELLO ----
-def handle_name(conn, log):
-    msg = recv_msg(conn, log)
+def handle_name(conn, log, buffer):
+    msg = recv_msg(conn, log, buffer)
     if msg is None:
         print("Client disconnected")
         return None
@@ -57,8 +65,8 @@ def handle_name(conn, log):
 
 
 # ---- handle START and reply READY ----
-def handle_start(conn, log):
-    msg = recv_msg(conn, log)
+def handle_start(conn, log, buffer):
+    msg = recv_msg(conn, log, buffer)
     if msg is None:
         print("Client disconnected")
         return None
@@ -87,50 +95,125 @@ def format_question(q):
     )
 
 
-# ---- ask questions randomly with no repeats + score ----
-def ask_questions_randomly(conn, log, num):
+# ---- ask questions randomly with skip/back + score ----
+def ask_questions_randomly(conn, log, buffer, num):
     selected = random.sample(QUESTIONS, num)  # random + no repeats
+    by_id = {q["id"]: q for q in selected}
+    queue = [q["id"] for q in selected]
+    skipped = []
+    answered = set()
+    final_pass = False  # after skipped return, answers are required
     correct = 0
     asked = 0
+    history = []  # remember every answer for the end review
 
-    for q in selected:
+    while queue or skipped:
+        if not queue and skipped:
+            queue = skipped
+            skipped = []
+            final_pass = True
+
+        qid = queue.pop(0)
+        q = by_id[qid]
         send_msg(conn, log, format_question(q))
 
-        msg = recv_msg(conn, log)
-        if msg is None:
-            print("Client disconnected during questions")
-            return correct, asked
+        while True:
+            msg = recv_msg(conn, log, buffer)
+            if msg is None:
+                print("Client disconnected during questions")
+                return correct, asked, history
 
-        if not msg.startswith("ANSWER|"):
-            send_msg(conn, log, "ERROR|Expected ANSWER|<id>|<A/B/C/D>")
-            return correct, asked
+            # ---- ANSWER|<id>|<A/B/C/D> ----
+            if msg.startswith("ANSWER|"):
+                parts = msg.split("|")
+                if len(parts) != 3:
+                    send_msg(conn, log, "ERROR|Use ANSWER|<id>|<A/B/C/D>")
+                    continue
+                try:
+                    ans_id = int(parts[1])
+                except ValueError:
+                    send_msg(conn, log, "ERROR|Invalid question id")
+                    continue
+                choice = parts[2].strip().upper()
+                if ans_id != qid:
+                    send_msg(conn, log, "ERROR|Wrong question id")
+                    continue
+                if choice not in ("A", "B", "C", "D"):
+                    send_msg(conn, log, "ERROR|Answer must be A, B, C, or D")
+                    continue
 
-        parts = msg.split("|")
-        if len(parts) != 3:
-            send_msg(conn, log, "ERROR|Use ANSWER|<id>|<A/B/C/D>")
-            return correct, asked
+                asked += 1
+                answered.add(qid)
+                is_right = choice == q["answer"]
+                history.append(
+                    {
+                        "id": qid,
+                        "text": q["text"],
+                        "yours": choice,
+                        "correct": q["answer"],
+                        "status": "ok" if is_right else "wrong",
+                    }
+                )
+                if is_right:
+                    correct += 1
+                    send_msg(conn, log, f"RESULT|correct|{correct}")
+                else:
+                    send_msg(conn, log, f"RESULT|wrong|{correct}")
+                break
 
-        choice = parts[2].strip().upper()
-        if choice not in ("A", "B", "C", "D"):
-            send_msg(conn, log, "ERROR|Answer must be A, B, C, or D")
-            return correct, asked
+            # ---- SKIP|<id> ----
+            elif msg.startswith("SKIP|"):
+                if final_pass:
+                    send_msg(conn, log, "ERROR|Must answer remaining questions")
+                    continue
+                parts = msg.split("|")
+                if len(parts) != 2:
+                    send_msg(conn, log, "ERROR|Use SKIP|<id>")
+                    continue
+                try:
+                    skip_id = int(parts[1])
+                except ValueError:
+                    send_msg(conn, log, "ERROR|Invalid question id")
+                    continue
+                if skip_id != qid:
+                    send_msg(conn, log, "ERROR|Wrong question id")
+                    continue
+                if qid not in answered and qid not in skipped:
+                    skipped.append(qid)
+                send_msg(conn, log, f"SKIPPED|{qid}")
+                break
 
-        asked += 1
-        if choice == q["answer"]:
-            correct += 1
-            send_msg(conn, log, f"RESULT|correct|{correct}")
-        else:
-            send_msg(conn, log, f"RESULT|wrong|{correct}")
+            # ---- BACK (open oldest skipped question) ----
+            elif msg == "BACK":
+                if not skipped:
+                    send_msg(conn, log, "ERROR|No skipped questions")
+                    continue
+                queue.insert(0, qid)  # put current aside
+                qid = skipped.pop(0)
+                q = by_id[qid]
+                send_msg(conn, log, format_question(q))
+                continue
 
-    return correct, asked
+            else:
+                send_msg(conn, log, "ERROR|Unknown command")
+
+    return correct, asked, history
 
 
-# ---- send final score as percent ----
-def send_final_score(conn, log, correct, asked):
+# ---- send answer review + final score ----
+def send_final_score(conn, log, buffer, correct, asked, history):
+    # REVIEW|<id>|<text>|<your_choice>|<correct_answer>|<ok|wrong>
+    for item in history:
+        send_msg(
+            conn,
+            log,
+            f"REVIEW|{item['id']}|{item['text']}|{item['yours']}|{item['correct']}|{item['status']}",
+        )
+
     percent = int((correct / asked) * 100) if asked else 0
     send_msg(conn, log, f"FINAL|{correct}/{asked}|{percent}%")
 
-    msg = recv_msg(conn, log)
+    msg = recv_msg(conn, log, buffer)
     if msg == "BYE":
         send_msg(conn, log, "BYE")
 
@@ -139,20 +222,21 @@ def send_final_score(conn, log, correct, asked):
 def handle_client(conn, addr):
     print(f"Connected by {addr}")
     log = []
+    buffer = [""]  # leftover TCP bytes between messages
 
-    player_name = handle_name(conn, log)
+    player_name = handle_name(conn, log, buffer)
     if player_name is None:
         write_log(log, "player")
         return
 
-    num = handle_start(conn, log)
+    num = handle_start(conn, log, buffer)
     if num is None:
         write_log(log, player_name)
         return
 
-    correct, asked = ask_questions_randomly(conn, log, num)
+    correct, asked, history = ask_questions_randomly(conn, log, buffer, num)
     if asked > 0:
-        send_final_score(conn, log, correct, asked)
+        send_final_score(conn, log, buffer, correct, asked, history)
     write_log(log, player_name)
 
 
