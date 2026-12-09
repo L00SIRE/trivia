@@ -3,14 +3,14 @@ import random
 from datetime import datetime
 from questions import QUESTIONS, MAX_QUESTIONS
 
-HOST = "127.0.0.1"  # Standard loopback interface address (localhost)
-PORT = 65432  # Port to listen on (non-privileged ports are > 1023)
+HOST = "127.0.0.1"
+PORT = 65432
 
 
-# ---- write session log to .txt ----
 def write_log(entries, player_name):
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_name = "".join(c if c.isalnum() else "_" for c in player_name) or "player"
+    # name comes from the client, so keep it from turning into a path
+    safe_name = "".join(c if c.isalnum() else "_" for c in player_name)
     filename = f"session_{safe_name}_{stamp}.txt"
     with open(filename, "w", encoding="utf-8") as f:
         for entry in entries:
@@ -18,7 +18,7 @@ def write_log(entries, player_name):
     print(f"Session log saved: {filename}")
 
 
-# ---- send / receive with logging (newline = end of one message) ----
+# messages end with a newline; buffer[0] holds leftover bytes from the last recv
 def recv_msg(conn, log, buffer):
     while "\n" not in buffer[0]:
         data = conn.recv(1024)
@@ -26,8 +26,7 @@ def recv_msg(conn, log, buffer):
             return None
         buffer[0] += data.decode()
 
-    line, rest = buffer[0].split("\n", 1)
-    buffer[0] = rest
+    line, buffer[0] = buffer[0].split("\n", 1)
     msg = line.strip()
     if not msg:
         return recv_msg(conn, log, buffer)
@@ -45,7 +44,6 @@ def send_msg(conn, log, msg):
     print(entry)
 
 
-# ---- handle NAME and reply HELLO (retry on bad input) ----
 def handle_name(conn, log, buffer):
     while True:
         msg = recv_msg(conn, log, buffer)
@@ -66,7 +64,6 @@ def handle_name(conn, log, buffer):
         return player_name
 
 
-# ---- handle START and reply READY (retry on bad / out-of-range) ----
 def handle_start(conn, log, buffer):
     while True:
         msg = recv_msg(conn, log, buffer)
@@ -78,9 +75,8 @@ def handle_start(conn, log, buffer):
             send_msg(conn, log, "ERROR|Expected START|<num_questions>")
             continue
 
-        raw_num = msg.split("|", 1)[1].strip()
         try:
-            num = int(raw_num)
+            num = int(msg.split("|", 1)[1])
         except ValueError:
             send_msg(conn, log, f"ERROR|Not a number. Choose between 1 and {MAX_QUESTIONS}")
             continue
@@ -93,28 +89,22 @@ def handle_start(conn, log, buffer):
         return num
 
 
-# ---- format a question message ----
 def format_question(q):
-    return (
-        f"QUESTION|{q['id']}|{q['text']}|"
-        f"A) {q['A']}|B) {q['B']}|C) {q['C']}|D) {q['D']}"
-    )
+    return f"QUESTION|{q['id']}|{q['text']}|A) {q['A']}|B) {q['B']}|C) {q['C']}|D) {q['D']}"
 
 
-# ---- ask questions randomly with skip/back + score ----
+# returns (correct, review lines), or None if the client left mid-game
 def ask_questions_randomly(conn, log, buffer, num):
-    selected = random.sample(QUESTIONS, num)  # random + no repeats
+    selected = random.sample(QUESTIONS, num)
     by_id = {q["id"]: q for q in selected}
     queue = [q["id"] for q in selected]
     skipped = []
-    answered = set()
-    final_pass = False  # after skipped return, answers are required
+    final_pass = False  # once we're back on skipped questions, they must be answered
     correct = 0
-    asked = 0
-    history = []  # remember every answer for the end review
+    review = []
 
     while queue or skipped:
-        if not queue and skipped:
+        if not queue:
             queue = skipped
             skipped = []
             final_pass = True
@@ -127,9 +117,8 @@ def ask_questions_randomly(conn, log, buffer, num):
             msg = recv_msg(conn, log, buffer)
             if msg is None:
                 print("Client disconnected during questions")
-                return correct, asked, history
+                return None
 
-            # ---- ANSWER|<id>|<A/B/C/D> ----
             if msg.startswith("ANSWER|"):
                 parts = msg.split("|")
                 if len(parts) != 3:
@@ -148,26 +137,13 @@ def ask_questions_randomly(conn, log, buffer, num):
                     send_msg(conn, log, "ERROR|Answer must be A, B, C, or D")
                     continue
 
-                asked += 1
-                answered.add(qid)
                 is_right = choice == q["answer"]
-                history.append(
-                    {
-                        "id": qid,
-                        "text": q["text"],
-                        "yours": choice,
-                        "correct": q["answer"],
-                        "status": "ok" if is_right else "wrong",
-                    }
-                )
                 if is_right:
                     correct += 1
-                    send_msg(conn, log, f"RESULT|correct|{correct}")
-                else:
-                    send_msg(conn, log, f"RESULT|wrong|{correct}")
+                review.append(f"REVIEW|{qid}|{q['text']}|{choice}|{q['answer']}|{'ok' if is_right else 'wrong'}")
+                send_msg(conn, log, f"RESULT|{'correct' if is_right else 'wrong'}|{correct}")
                 break
 
-            # ---- SKIP|<id> ----
             elif msg.startswith("SKIP|"):
                 if final_pass:
                     send_msg(conn, log, "ERROR|Must answer remaining questions")
@@ -184,69 +160,47 @@ def ask_questions_randomly(conn, log, buffer, num):
                 if skip_id != qid:
                     send_msg(conn, log, "ERROR|Wrong question id")
                     continue
-                if qid not in answered and qid not in skipped:
-                    skipped.append(qid)
+                skipped.append(qid)
                 send_msg(conn, log, f"SKIPPED|{qid}")
                 break
 
-            # ---- BACK (open oldest skipped question) ----
             elif msg == "BACK":
                 if not skipped:
                     send_msg(conn, log, "ERROR|No skipped questions")
                     continue
-                queue.insert(0, qid)  # put current aside
+                # current question goes back to the front of the line
+                queue.insert(0, qid)
                 qid = skipped.pop(0)
                 q = by_id[qid]
                 send_msg(conn, log, format_question(q))
-                continue
 
-            # ---- unexpected mid-game input ----
             else:
-                send_msg(
-                    conn,
-                    log,
-                    "ERROR|Unknown command. Use ANSWER|<id>|<A/B/C/D>, SKIP|<id>, or BACK",
-                )
-                continue
+                send_msg(conn, log, "ERROR|Unknown command. Use ANSWER|<id>|<A/B/C/D>, SKIP|<id>, or BACK")
 
-    return correct, asked, history
+    return correct, review
 
 
-# ---- send answer review + final score + BYE ----
-def send_final_score(conn, log, buffer, correct, asked, history):
-    # REVIEW|<id>|<text>|<your_choice>|<correct_answer>|<ok|wrong>
-    for item in history:
-        send_msg(
-            conn,
-            log,
-            f"REVIEW|{item['id']}|{item['text']}|{item['yours']}|{item['correct']}|{item['status']}",
-        )
+def send_final_score(conn, log, buffer, correct, review, num):
+    for line in review:
+        send_msg(conn, log, line)
 
-    percent = int((correct / asked) * 100) if asked else 0
-    send_msg(conn, log, f"FINAL|{correct}/{asked}|{percent}%")
+    percent = int(correct / num * 100)
+    send_msg(conn, log, f"FINAL|{correct}/{num}|{percent}%")
 
-    # Wait for clean BYE from client
     msg = recv_msg(conn, log, buffer)
-    if msg is None:
-        print("Client closed connection without BYE")
-        return
     if msg == "BYE":
         send_msg(conn, log, "BYE")
         print("Clean disconnect (BYE exchanged)")
+    elif msg is None:
+        print("Client closed connection without BYE")
     else:
         send_msg(conn, log, "ERROR|Expected BYE")
-        # still accept a late BYE once
-        msg = recv_msg(conn, log, buffer)
-        if msg == "BYE":
-            send_msg(conn, log, "BYE")
-            print("Clean disconnect (BYE exchanged)")
 
 
-# ---- handle one client session ----
 def handle_client(conn, addr):
     print(f"Connected by {addr}")
     log = []
-    buffer = [""]  # leftover TCP bytes between messages
+    buffer = [""]
     player_name = "player"
 
     try:
@@ -259,16 +213,15 @@ def handle_client(conn, addr):
         if num is None:
             return
 
-        correct, asked, history = ask_questions_randomly(conn, log, buffer, num)
-        if asked > 0:
-            send_final_score(conn, log, buffer, correct, asked, history)
-        else:
-            print("No answers recorded; skipping final score")
+        result = ask_questions_randomly(conn, log, buffer, num)
+        if result is None:
+            return
+        correct, review = result
+        send_final_score(conn, log, buffer, correct, review, num)
     finally:
         write_log(log, player_name)
 
 
-# ---- main ----
 def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

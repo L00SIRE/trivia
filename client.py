@@ -1,11 +1,11 @@
 import socket
 from questions import MAX_QUESTIONS
 
-HOST = "127.0.0.1"  # The server's hostname or IP address
-PORT = 65432  # The port used by the server
+HOST = "127.0.0.1"
+PORT = 65432
 
 
-# ---- send / receive helpers (newline = end of one message) ----
+# messages end with a newline; buffer[0] holds leftover bytes from the last recv
 def recv_msg(sock, buffer):
     while "\n" not in buffer[0]:
         data = sock.recv(1024)
@@ -13,8 +13,7 @@ def recv_msg(sock, buffer):
             return None
         buffer[0] += data.decode()
 
-    line, rest = buffer[0].split("\n", 1)
-    buffer[0] = rest
+    line, buffer[0] = buffer[0].split("\n", 1)
     msg = line.strip()
     if not msg:
         return recv_msg(sock, buffer)
@@ -25,7 +24,6 @@ def send_msg(sock, msg):
     sock.sendall((msg + "\n").encode())
 
 
-# ---- ask for name and greet (retry until server accepts) ----
 def ask_name(sock, buffer):
     while True:
         name = input("Enter your name: ").strip()
@@ -49,20 +47,14 @@ def ask_name(sock, buffer):
         return None
 
 
-# ---- ask how many questions (retry until server accepts) ----
 def ask_num_questions(sock, buffer):
     while True:
         raw = input(f"How many questions do you want? (1-{MAX_QUESTIONS}): ").strip()
-        if not raw.isdigit():
+        if not raw.isdigit() or not 1 <= int(raw) <= MAX_QUESTIONS:
             print(f"Please enter a whole number from 1 to {MAX_QUESTIONS}.")
             continue
 
-        num = int(raw)
-        if num < 1 or num > MAX_QUESTIONS:
-            print(f"Out of range. Please enter a number from 1 to {MAX_QUESTIONS}.")
-            continue
-
-        send_msg(sock, f"START|{num}")
+        send_msg(sock, f"START|{raw}")
         reply = recv_msg(sock, buffer)
         if reply is None:
             print("Server closed the connection")
@@ -72,19 +64,14 @@ def ask_num_questions(sock, buffer):
             continue
         if reply.startswith("READY|"):
             print(reply)
-            return num
+            return int(raw)
 
         print(f"Unexpected reply: {reply}")
         return None
 
 
-# ---- show one question on screen ----
+# parts = QUESTION|id|text|A) ...|B) ...|C) ...|D) ...
 def show_question(parts):
-    # parts = QUESTION|id|text|A)|B)|C)|D)
-    if len(parts) < 7:
-        print("ERROR|Bad QUESTION message from server")
-        return None
-
     print("\n" + "-" * 40)
     print(f"Question {parts[1]}: {parts[2]}")
     for option in parts[3:]:
@@ -93,87 +80,50 @@ def show_question(parts):
     return parts[1]
 
 
-# ---- handle A/B/C/D, SKIP, or BACK for current question ----
+# keeps asking until the current question is answered or skipped; False if the server is gone
 def handle_player_choice(sock, buffer, current_id):
     while True:
         choice = input("Your choice: ").strip().upper()
-
-        if not choice:
-            print("Empty input. Use A/B/C/D, SKIP, or BACK.")
-            continue
-
         if choice in ("A", "B", "C", "D"):
             send_msg(sock, f"ANSWER|{current_id}|{choice}")
-            reply = recv_msg(sock, buffer)
-            if reply is None:
-                print("Server closed the connection")
-                return None
-            if reply.startswith("ERROR"):
-                print(reply)
-                continue
-            if reply.startswith("RESULT|"):
-                result_parts = reply.split("|")
-                if len(result_parts) >= 3:
-                    print(f"{result_parts[1].upper()}! Score so far: {result_parts[2]}")
-                else:
-                    print(reply)
-                return current_id
-            print(f"Unexpected reply: {reply}")
-            continue
-
-        if choice == "SKIP":
+        elif choice == "SKIP":
             send_msg(sock, f"SKIP|{current_id}")
-            reply = recv_msg(sock, buffer)
-            if reply is None:
-                print("Server closed the connection")
-                return None
-            if reply.startswith("ERROR"):
-                print(reply)
-                continue
-            if reply.startswith("SKIPPED|"):
-                print(f"Skipped question {current_id}")
-                return current_id
-            print(f"Unexpected reply: {reply}")
-            continue
-
-        if choice == "BACK":
+        elif choice == "BACK":
             send_msg(sock, "BACK")
-            reply = recv_msg(sock, buffer)
-            if reply is None:
-                print("Server closed the connection")
-                return None
-            if reply.startswith("ERROR"):
-                print(reply)
-                continue
-            if reply.startswith("QUESTION|"):
-                parts = reply.split("|")
-                new_id = show_question(parts)
-                if new_id is None:
-                    continue
-                current_id = new_id
-                continue
-            print(f"Unexpected reply: {reply}")
+        else:
+            print("Invalid input. Use A/B/C/D, SKIP, or BACK.")
             continue
 
-        print("Invalid input. Use A/B/C/D, SKIP, or BACK.")
+        reply = recv_msg(sock, buffer)
+        if reply is None:
+            print("Server closed the connection")
+            return False
+
+        parts = reply.split("|")
+        if parts[0] == "RESULT":
+            print(f"{parts[1].upper()}! Score so far: {parts[2]}")
+            return True
+        if parts[0] == "SKIPPED":
+            print(f"Skipped question {current_id}")
+            return True
+        if parts[0] == "QUESTION":
+            # BACK sent us a skipped question, so answer that one now
+            current_id = show_question(parts)
+        else:
+            print(reply)
 
 
-# ---- clean BYE disconnect ----
 def say_bye(sock, buffer):
     try:
         send_msg(sock, "BYE")
-        reply = recv_msg(sock, buffer)
-        if reply == "BYE":
+        if recv_msg(sock, buffer) == "BYE":
             print("Disconnected cleanly. Bye!")
-        elif reply:
-            print(reply)
-        else:
-            print("Disconnected.")
+            return
     except OSError:
-        print("Disconnected.")
+        pass
+    print("Disconnected.")
 
 
-# ---- ask / answer questions (with skip/back + score + review) ----
 def ask_questions(sock, buffer):
     review_started = False
 
@@ -183,59 +133,47 @@ def ask_questions(sock, buffer):
             print("Server closed the connection")
             return
 
-        if msg.startswith("QUESTION|"):
-            parts = msg.split("|")
+        parts = msg.split("|")
+        if parts[0] == "QUESTION":
             current_id = show_question(parts)
-            if current_id is None:
-                continue
-            if handle_player_choice(sock, buffer, current_id) is None:
+            if not handle_player_choice(sock, buffer, current_id):
                 return
 
-        # REVIEW|<id>|<text>|<yours>|<correct>|<ok|wrong>
-        elif msg.startswith("REVIEW|"):
-            parts = msg.split("|")
-            if len(parts) < 6:
-                print(f"Bad REVIEW message: {msg}")
-                continue
+        # REVIEW|id|text|yours|correct|ok or wrong
+        elif parts[0] == "REVIEW":
             if not review_started:
                 print("\n" + "=" * 40)
                 print("Answer review:")
                 review_started = True
 
-            qid, text, yours, right, status = parts[1], parts[2], parts[3], parts[4], parts[5]
+            qid, text, yours, right, status = parts[1:6]
             if status == "wrong":
-                print(f"  Q{qid} WRONG — {text}")
+                print(f"  Q{qid} WRONG - {text}")
                 print(f"       Your answer: {yours} | Correct answer: {right}")
             else:
-                print(f"  Q{qid} OK    — {text}")
+                print(f"  Q{qid} OK    - {text}")
                 print(f"       Your answer: {yours}")
 
-        elif msg.startswith("FINAL|"):
-            parts = msg.split("|")
+        elif parts[0] == "FINAL":
             print("=" * 40)
-            if len(parts) >= 3:
-                print(f"Game over! Score: {parts[1]} ({parts[2]})")
-            else:
-                print(msg)
+            print(f"Game over! Score: {parts[1]} ({parts[2]})")
             say_bye(sock, buffer)
             return
 
-        elif msg.startswith("ERROR|"):
+        elif parts[0] == "ERROR":
             print(msg)
-            # mid-protocol fatal errors end the client loop
             return
 
         else:
             print(f"Unexpected message: {msg}")
 
 
-# ---- main ----
 def main():
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.connect((HOST, PORT))
             print("Connected to the trivia server")
-            buffer = [""]  # leftover TCP bytes between messages
+            buffer = [""]
 
             if ask_name(s, buffer) is None:
                 return
