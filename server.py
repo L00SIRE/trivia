@@ -45,46 +45,52 @@ def send_msg(conn, log, msg):
     print(entry)
 
 
-# ---- handle NAME and reply HELLO ----
+# ---- handle NAME and reply HELLO (retry on bad input) ----
 def handle_name(conn, log, buffer):
-    msg = recv_msg(conn, log, buffer)
-    if msg is None:
-        print("Client disconnected")
-        return None
-    if not msg.startswith("NAME|"):
-        send_msg(conn, log, "ERROR|Expected NAME|<name>")
-        return None
+    while True:
+        msg = recv_msg(conn, log, buffer)
+        if msg is None:
+            print("Client disconnected")
+            return None
 
-    player_name = msg.split("|", 1)[1].strip()
-    if not player_name:
-        send_msg(conn, log, "ERROR|Name cannot be empty")
-        return None
+        if not msg.startswith("NAME|"):
+            send_msg(conn, log, "ERROR|Expected NAME|<name>")
+            continue
 
-    send_msg(conn, log, f"HELLO|{player_name}")
-    return player_name
+        player_name = msg.split("|", 1)[1].strip()
+        if not player_name:
+            send_msg(conn, log, "ERROR|Name cannot be empty")
+            continue
+
+        send_msg(conn, log, f"HELLO|{player_name}")
+        return player_name
 
 
-# ---- handle START and reply READY ----
+# ---- handle START and reply READY (retry on bad / out-of-range) ----
 def handle_start(conn, log, buffer):
-    msg = recv_msg(conn, log, buffer)
-    if msg is None:
-        print("Client disconnected")
-        return None
-    if not msg.startswith("START|"):
-        send_msg(conn, log, "ERROR|Expected START|<num_questions>")
-        return None
+    while True:
+        msg = recv_msg(conn, log, buffer)
+        if msg is None:
+            print("Client disconnected")
+            return None
 
-    try:
-        num = int(msg.split("|", 1)[1].strip())
-    except ValueError:
-        num = -1
+        if not msg.startswith("START|"):
+            send_msg(conn, log, "ERROR|Expected START|<num_questions>")
+            continue
 
-    if num < 1 or num > MAX_QUESTIONS:
-        send_msg(conn, log, f"ERROR|Choose between 1 and {MAX_QUESTIONS}")
-        return None
+        raw_num = msg.split("|", 1)[1].strip()
+        try:
+            num = int(raw_num)
+        except ValueError:
+            send_msg(conn, log, f"ERROR|Not a number. Choose between 1 and {MAX_QUESTIONS}")
+            continue
 
-    send_msg(conn, log, f"READY|{num}")
-    return num
+        if num < 1 or num > MAX_QUESTIONS:
+            send_msg(conn, log, f"ERROR|Choose between 1 and {MAX_QUESTIONS}")
+            continue
+
+        send_msg(conn, log, f"READY|{num}")
+        return num
 
 
 # ---- format a question message ----
@@ -194,13 +200,19 @@ def ask_questions_randomly(conn, log, buffer, num):
                 send_msg(conn, log, format_question(q))
                 continue
 
+            # ---- unexpected mid-game input ----
             else:
-                send_msg(conn, log, "ERROR|Unknown command")
+                send_msg(
+                    conn,
+                    log,
+                    "ERROR|Unknown command. Use ANSWER|<id>|<A/B/C/D>, SKIP|<id>, or BACK",
+                )
+                continue
 
     return correct, asked, history
 
 
-# ---- send answer review + final score ----
+# ---- send answer review + final score + BYE ----
 def send_final_score(conn, log, buffer, correct, asked, history):
     # REVIEW|<id>|<text>|<your_choice>|<correct_answer>|<ok|wrong>
     for item in history:
@@ -213,9 +225,21 @@ def send_final_score(conn, log, buffer, correct, asked, history):
     percent = int((correct / asked) * 100) if asked else 0
     send_msg(conn, log, f"FINAL|{correct}/{asked}|{percent}%")
 
+    # Wait for clean BYE from client
     msg = recv_msg(conn, log, buffer)
+    if msg is None:
+        print("Client closed connection without BYE")
+        return
     if msg == "BYE":
         send_msg(conn, log, "BYE")
+        print("Clean disconnect (BYE exchanged)")
+    else:
+        send_msg(conn, log, "ERROR|Expected BYE")
+        # still accept a late BYE once
+        msg = recv_msg(conn, log, buffer)
+        if msg == "BYE":
+            send_msg(conn, log, "BYE")
+            print("Clean disconnect (BYE exchanged)")
 
 
 # ---- handle one client session ----
@@ -223,26 +247,31 @@ def handle_client(conn, addr):
     print(f"Connected by {addr}")
     log = []
     buffer = [""]  # leftover TCP bytes between messages
+    player_name = "player"
 
-    player_name = handle_name(conn, log, buffer)
-    if player_name is None:
-        write_log(log, "player")
-        return
+    try:
+        name = handle_name(conn, log, buffer)
+        if name is None:
+            return
+        player_name = name
 
-    num = handle_start(conn, log, buffer)
-    if num is None:
+        num = handle_start(conn, log, buffer)
+        if num is None:
+            return
+
+        correct, asked, history = ask_questions_randomly(conn, log, buffer, num)
+        if asked > 0:
+            send_final_score(conn, log, buffer, correct, asked, history)
+        else:
+            print("No answers recorded; skipping final score")
+    finally:
         write_log(log, player_name)
-        return
-
-    correct, asked, history = ask_questions_randomly(conn, log, buffer, num)
-    if asked > 0:
-        send_final_score(conn, log, buffer, correct, asked, history)
-    write_log(log, player_name)
 
 
 # ---- main ----
 def main():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((HOST, PORT))
         s.listen()
         print("The server is ready to receive")
